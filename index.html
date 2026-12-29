@@ -54,8 +54,8 @@ for(const[rel,href]of[['manifest','data:application/manifest+json,'+encodeURICom
 /* Shot plan */
 const plan=[];
 const ring=(name,n,pitch)=>{for(let i=0;i<n;i++)plan.push({name,i,n,pitch,yaw:i*360/n})};
-ring('Center ring',12,0);ring('Upper ring',8,45);ring('Lower ring',8,-45);
-plan.push({name:'Top',i:0,n:1,pitch:90,yaw:0},{name:'Bottom',i:0,n:1,pitch:-90,yaw:0});
+ring('Center ring',14,0);ring('Upper ring',12,40);ring('Lower ring',12,-40);
+for(const[name,pitch]of[['Top',90],['Bottom',-90]])for(let i=0;i<2;i++)plan.push({name,i,n:2,pitch,yaw:i*90});
 let shots=[],busy=false;
 
 function fit(){if(!video.videoWidth)return;const box=frame.parentElement,a=video.videoWidth/video.videoHeight;
@@ -69,35 +69,43 @@ async function start(){
 
 async function drawGhost(){
  const w=ghost.width=video.videoWidth,h=ghost.height=video.videoHeight,g=ghost.getContext('2d');
- const k=shots.length,s=plan[k];if(!s||!k||s.n===1)return;
- const first=s.i===0,src=first?0:k-1;
- const img=await createImageBitmap(shots[src].blob);
+ const k=shots.length,s=plan[k];if(!s||!k||Math.abs(s.pitch)===90)return;
+ const long=Math.tan($('fov').value*RAD/2),m=Math.max(w,h);
+ const hf=2*Math.atan(long*w/m)/RAD,vf=2*Math.atan(long*h/m)/RAD;
+ const gap=a=>((a+540)%360)-180;
+ /* nearest center-ring photo, for the row seam */
+ let c=null;if(s.pitch)for(const t of shots)if(!t.pitch&&(!c||Math.abs(gap(t.yaw-s.yaw))<Math.abs(gap(c.yaw-s.yaw))))c=t;
+ const side=s.i?await createImageBitmap(shots[k-1].blob):null;
+ const row=c?await createImageBitmap(c.blob):null;
  if(shots.length!==k)return;
- g.globalAlpha=.45;g.fillStyle=g.strokeStyle='#ffcb47';
+ g.fillStyle=g.strokeStyle='#ffcb47';g.lineWidth=w*.008;
  const dot=(x,y)=>{g.beginPath();g.arc(x,y,w*.012,0,7);g.fill()};
- g.lineWidth=w*.008;
- if(!first){
-  g.drawImage(img,img.width*.7,0,img.width*.3,img.height,0,0,w*.3,h);g.globalAlpha=1;
-  for(let j=1;j<5;j++)dot(w*.3,h*j/5);
-  for(const y of[h*.35,h*.65]){g.beginPath();g.moveTo(w*.62,y);g.lineTo(w*.4,y);g.lineTo(w*.46,y-w*.04);g.moveTo(w*.4,y);g.lineTo(w*.46,y+w*.04);g.stroke()}
- }else{
-  const up=s.pitch>0,sy=up?0:img.height*.7,dy=up?h*.7:0,edge=up?h*.7:h*.3;
-  g.drawImage(img,0,sy,img.width,img.height*.3,0,dy,w,h*.3);g.globalAlpha=1;
-  for(let j=1;j<5;j++)dot(w*j/5,edge);
+ if(row){
+  const f=Math.max(.25,Math.min(.5,1-Math.abs(s.pitch)/vf)),up=s.pitch>0;
+  g.globalAlpha=.28;
+  g.drawImage(row,0,up?0:row.height*(1-f),row.width,row.height*f,gap(c.yaw-s.yaw)/hf*w,up?h*(1-f):0,w,h*f);
+  g.globalAlpha=.8;for(let j=1;j<5;j++)dot(w*j/5,up?h*(1-f):h*f);
+  row.close();
  }
- img.close();
+ if(side){
+  const f=Math.max(.35,Math.min(.5,1-360/s.n*Math.cos(s.pitch*RAD)/hf));
+  g.globalAlpha=.45;g.drawImage(side,side.width*(1-f),0,side.width*f,side.height,0,0,w*f,h);g.globalAlpha=1;
+  for(let j=1;j<5;j++)dot(w*f,h*j/5);
+  for(const y of[h*.4,h*.6]){g.beginPath();g.moveTo(w*.78,y);g.lineTo(w*.58,y);g.lineTo(w*.64,y-w*.04);g.moveTo(w*.58,y);g.lineTo(w*.64,y+w*.04);g.stroke()}
+  side.close();
+ }
 }
 
 function update(){
  const k=shots.length,s=plan[k];
  $('fill').style.width=k/plan.length*100+'%';
  $('undo').disabled=!k;$('finish').disabled=k<2;$('shutter').disabled=!s||!video.videoWidth;
- if(!s){$('title').textContent='All 30 photos taken';$('hint').textContent='Tap Finish & Stitch.';}
- else{$('title').textContent=s.n>1?`${s.name}: ${s.i+1} of ${s.n}`:s.name;
+ if(!s){$('title').textContent=`All ${plan.length} photos taken`;$('hint').textContent='Tap Finish & Stitch.';}
+ else{$('title').textContent=`${s.name}: ${s.i+1} of ${s.n}`;
  let t;
- if(s.n===1)t=s.pitch>0?'Face your start direction, then point straight up.':'Face your start direction, then point straight down. Keep feet out of view if you can.';
- else if(s.i===0)t=!k?'Hold the phone level. This is your start direction.':`Face your start direction and tilt ${s.pitch>0?'up':'down'} 45°. Match the faint strip.`;
- else t=`Turn right about ${360/s.n}° until the scene matches the ghost. Keep the lens in the same spot.`;
+ if(Math.abs(s.pitch)===90){const d=s.pitch>0?'up':'down';t=s.i?`Turn your body 90° right, keep the phone upright in your hands, and point straight ${d} again.`:`Face your start direction and point straight ${d}.`}
+ else if(s.i===0)t=!k?'Hold the phone level. This is your start direction.':`Face your start direction and tilt ${s.pitch>0?'up':'down'} 40°. Match the faint center-ring strip.`;
+ else t=`Turn right about ${Math.round(360/s.n)}° until the scene matches the ghost. Keep the lens in the same spot.`;
  $('hint').textContent=t;}
  if(video.videoWidth)drawGhost();
 }
@@ -110,11 +118,11 @@ $('shutter').onclick=()=>{
  c.toBlob(blob=>{shots.push({blob,...plan[shots.length]});busy=false;navigator.vibrate&&navigator.vibrate(30);update()},'image/jpeg',.92);
 };
 $('undo').onclick=()=>{shots.pop();update()};
-$('fov').oninput=e=>$('fovv').textContent=e.target.value;
+$('fov').oninput=e=>{$('fovv').textContent=e.target.value;update()};
 
 /* Projection: visit every equirect pixel that one photo covers */
 function project(p,yaw,pitch,W,H,step,cb){
- const long=Math.tan($('fov').value*RAD/2),m=Math.max(p.w,p.h),tx=long*p.w/m,ty=long*p.h/m;
+ const long=Math.tan($('fov').value*RAD/2)*1.05,m=Math.max(p.w,p.h),tx=long*p.w/m,ty=long*p.h/m;
  const cy=Math.cos(yaw*RAD),sy=Math.sin(yaw*RAD),cp=Math.cos(pitch*RAD),sp=Math.sin(pitch*RAD);
  const R=Math.atan(Math.hypot(tx,ty)),P=pitch*RAD;
  const half=Math.abs(P)+R<Math.PI/2?Math.asin(Math.sin(R)/cp):Math.PI;
@@ -132,7 +140,7 @@ function project(p,yaw,pitch,W,H,step,cb){
    if(u<=-1||u>=1||v<=-1||v>=1)continue;
    const q=(1-Math.abs(u))*(1-Math.abs(v));
    const i=(((1-v)/2*p.h)|0)*p.w+(((u+1)/2*p.w)|0);
-   cb(y*W+xx,i*4,q*q*q+1e-6);
+   cb(y*W+xx,i*4,q*q+1e-6);
   }
  }
 }
