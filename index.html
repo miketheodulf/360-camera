@@ -33,7 +33,7 @@ progress{width:80%;accent-color:#ffcb47}
 <header><div id="title">Sphere Camera</div><div id="hint">Hold your phone upright and allow camera access.</div></header>
 <div id="bar"><div id="fill"></div></div>
 <main><div id="frame"><video id="video" playsinline muted autoplay></video><canvas id="ghost"></canvas></div></main>
-<label>Lens angle (long side): <b id="fovv">68</b>°. Lower it if stitched objects repeat, raise it if they are cut off.<br><input id="fov" type="range" min="55" max="85" value="68"><br><span id="lockmsg">Exposure locks on your first shot.</span> <button id="unlock" style="padding:4px 10px;font-size:12px">Reset Lock</button></label>
+<label>Lens angle (long side): <b id="fovv">68</b>°. Lower it if stitched objects repeat, raise it if they are cut off.<br><input id="fov" type="range" min="55" max="85" value="68"><br><span id="lockmsg">Color and focus lock on your first shot.</span> <button id="unlock" style="padding:4px 10px;font-size:12px">Reset Lock</button></label>
 <footer><button id="undo" disabled>Undo Last</button><button id="shutter" aria-label="Take photo" disabled></button><button id="finish" disabled>Finish &amp; Stitch</button></footer>
 <div class="screen" id="busy"><div id="status">Stitching</div><progress id="prog" max="1" value="0"></progress></div>
 <div class="screen" id="view"><div><button id="back">Back to camera</button><button id="dl">Download 360 JPG</button></div></div>
@@ -110,9 +110,9 @@ function update(){
  if(video.videoWidth)drawGhost();
 }
 
-/* exposure, white balance and focus lock */
+/* white balance and focus lock; exposure stays automatic because manual mode darkens many phones */
 let locked=false;
-const modes=[['exposureMode',['exposureTime','iso'],'exposure'],['whiteBalanceMode',['colorTemperature'],'white balance'],['focusMode',['focusDistance'],'focus']];
+const modes=[['whiteBalanceMode',['colorTemperature'],'white balance'],['focusMode',['focusDistance'],'focus']];
 async function setLock(on){
  const t=video.srcObject.getVideoTracks()[0],caps=t.getCapabilities?t.getCapabilities():{},now=t.getSettings(),sets=[],done=[];
  for(const[key,values,label]of modes){
@@ -201,7 +201,7 @@ async function stitch(){
   /* match brightness to what is already placed, ignoring clipped pixels */
   let before=0,mine=0;
   project(p,yaw,pitch,w,h,2,(k,i)=>{const l=gray(i);if(lq[k]&&l>8&&l<247&&low[k]>8&&low[k]<247){before+=low[k];mine+=l}});
-  const gain=mine?Math.max(.75,Math.min(1.33,before/mine)):1;
+  const gain=mine?Math.max(.65,Math.min(1.5,before/mine)):1;
   for(let i=0;i<d.length;i+=4){d[i]*=gain;d[i+1]*=gain;d[i+2]*=gain}
   project(p,yaw,pitch,w,h,1,(k,i,q)=>{low[k]+=(gray(i)-low[k])*seam(q,lq[k]);if(q>lq[k])lq[k]=q});
   project(p,yaw,pitch,W,H,1,(k,i,q)=>{
