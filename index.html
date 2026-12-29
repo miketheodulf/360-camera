@@ -1,0 +1,229 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<meta name="theme-color" content="#0d2230">
+<meta name="mobile-web-app-capable" content="yes">
+<title>Sphere Camera</title>
+<style>
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:#0d2230;color:#eaf4f4;font:16px system-ui,sans-serif;overscroll-behavior:none}
+body{display:flex;flex-direction:column;height:100dvh;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
+header{padding:10px 16px;text-align:center}
+#title{font-weight:700;font-size:18px}#hint{font-size:14px;opacity:.8;min-height:36px}
+#bar{height:4px;background:#24465a}#fill{height:100%;width:0;background:#ffcb47}
+main{flex:1;min-height:0;display:flex;align-items:center;justify-content:center;padding:8px}
+#frame{position:relative;background:#000;overflow:hidden;border-radius:8px}
+#frame video,#frame canvas{position:absolute;inset:0;width:100%;height:100%}
+footer{display:flex;align-items:center;justify-content:space-between;padding:10px 16px;gap:8px}
+button{border:0;border-radius:24px;background:#24465a;color:#eaf4f4;padding:12px 16px;font:600 15px system-ui}
+button:disabled{opacity:.35}
+#shutter{width:76px;height:76px;border-radius:50%;background:#35c46a;border:5px solid #eaf4f4;flex:none}
+label{font-size:12px;text-align:center;opacity:.8;padding-bottom:6px}
+.screen{position:fixed;inset:0;background:#0d2230;display:none;flex-direction:column;align-items:center;justify-content:center;gap:16px;padding:24px;text-align:center}
+.screen.on{display:flex}
+#view{padding:0}#view canvas{position:absolute;inset:0;touch-action:none}
+#view div{position:absolute;bottom:calc(16px + env(safe-area-inset-bottom));display:flex;gap:10px}
+#dl{background:#ffcb47;color:#0d2230}
+progress{width:80%;accent-color:#ffcb47}
+</style>
+</head>
+<body>
+<header><div id="title">Sphere Camera</div><div id="hint">Hold your phone upright and allow camera access.</div></header>
+<div id="bar"><div id="fill"></div></div>
+<main><div id="frame"><video id="video" playsinline muted autoplay></video><canvas id="ghost"></canvas></div></main>
+<label>Lens angle (long side): <b id="fovv">68</b>°. Lower it if stitched objects repeat, raise it if they are cut off.<br><input id="fov" type="range" min="55" max="85" value="68"></label>
+<footer><button id="undo" disabled>Undo Last</button><button id="shutter" aria-label="Take photo" disabled></button><button id="finish" disabled>Finish &amp; Stitch</button></footer>
+<div class="screen" id="busy"><div id="status">Stitching</div><progress id="prog" max="1" value="0"></progress></div>
+<div class="screen" id="view"><div><button id="back">Back to camera</button><button id="dl">Download 360 JPG</button></div></div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+const $=id=>document.getElementById(id),RAD=Math.PI/180;
+const video=$('video'),ghost=$('ghost'),frame=$('frame');
+
+/* PWA manifest and icon */
+(()=>{const c=document.createElement('canvas');c.width=c.height=512;const g=c.getContext('2d');
+g.fillStyle='#0d2230';g.fillRect(0,0,512,512);g.strokeStyle='#ffcb47';g.lineWidth=24;
+for(const rx of[180,80]){g.beginPath();g.ellipse(256,256,rx,180,0,0,7);g.stroke()}
+g.beginPath();g.ellipse(256,256,180,60,0,0,7);g.stroke();
+const icon=c.toDataURL(),url=location.href.split('#')[0];
+const m={name:'Sphere Camera',short_name:'360 Cam',start_url:url,display:'standalone',background_color:'#0d2230',theme_color:'#0d2230',icons:[{src:icon,sizes:'512x512',type:'image/png'}]};
+for(const[rel,href]of[['manifest','data:application/manifest+json,'+encodeURIComponent(JSON.stringify(m))],['icon',icon]]){const l=document.createElement('link');l.rel=rel;l.href=href;document.head.append(l)}})();
+
+/* Shot plan */
+const plan=[];
+const ring=(name,n,pitch)=>{for(let i=0;i<n;i++)plan.push({name,i,n,pitch,yaw:i*360/n})};
+ring('Center ring',12,0);ring('Upper ring',8,45);ring('Lower ring',8,-45);
+plan.push({name:'Top',i:0,n:1,pitch:90,yaw:0},{name:'Bottom',i:0,n:1,pitch:-90,yaw:0});
+let shots=[],busy=false;
+
+function fit(){if(!video.videoWidth)return;const box=frame.parentElement,a=video.videoWidth/video.videoHeight;
+const h=Math.min(box.clientHeight-16,(box.clientWidth-16)/a);frame.style.height=h+'px';frame.style.width=h*a+'px'}
+addEventListener('resize',()=>{fit();update()});
+async function start(){
+ try{video.srcObject=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:'environment'},width:{ideal:1280},height:{ideal:720}}});
+ video.onloadedmetadata=()=>{fit();$('shutter').disabled=false;update()};}
+ catch(e){$('hint').textContent='Camera unavailable. Open this page over https in Chrome, allow the camera, then reload.'}
+}
+
+async function drawGhost(){
+ const w=ghost.width=video.videoWidth,h=ghost.height=video.videoHeight,g=ghost.getContext('2d');
+ const k=shots.length,s=plan[k];if(!s||!k||s.n===1)return;
+ const first=s.i===0,src=first?0:k-1;
+ const img=await createImageBitmap(shots[src].blob);
+ if(shots.length!==k)return;
+ g.globalAlpha=.45;g.fillStyle=g.strokeStyle='#ffcb47';
+ const dot=(x,y)=>{g.beginPath();g.arc(x,y,w*.012,0,7);g.fill()};
+ g.lineWidth=w*.008;
+ if(!first){
+  g.drawImage(img,img.width*.7,0,img.width*.3,img.height,0,0,w*.3,h);g.globalAlpha=1;
+  for(let j=1;j<5;j++)dot(w*.3,h*j/5);
+  for(const y of[h*.35,h*.65]){g.beginPath();g.moveTo(w*.62,y);g.lineTo(w*.4,y);g.lineTo(w*.46,y-w*.04);g.moveTo(w*.4,y);g.lineTo(w*.46,y+w*.04);g.stroke()}
+ }else{
+  const up=s.pitch>0,sy=up?0:img.height*.7,dy=up?h*.7:0,edge=up?h*.7:h*.3;
+  g.drawImage(img,0,sy,img.width,img.height*.3,0,dy,w,h*.3);g.globalAlpha=1;
+  for(let j=1;j<5;j++)dot(w*j/5,edge);
+ }
+ img.close();
+}
+
+function update(){
+ const k=shots.length,s=plan[k];
+ $('fill').style.width=k/plan.length*100+'%';
+ $('undo').disabled=!k;$('finish').disabled=k<2;$('shutter').disabled=!s||!video.videoWidth;
+ if(!s){$('title').textContent='All 30 photos taken';$('hint').textContent='Tap Finish & Stitch.';}
+ else{$('title').textContent=s.n>1?`${s.name}: ${s.i+1} of ${s.n}`:s.name;
+ let t;
+ if(s.n===1)t=s.pitch>0?'Face your start direction, then point straight up.':'Face your start direction, then point straight down. Keep feet out of view if you can.';
+ else if(s.i===0)t=!k?'Hold the phone level. This is your start direction.':`Face your start direction and tilt ${s.pitch>0?'up':'down'} 45°. Match the faint strip.`;
+ else t=`Turn right about ${360/s.n}° until the scene matches the ghost. Keep the lens in the same spot.`;
+ $('hint').textContent=t;}
+ if(video.videoWidth)drawGhost();
+}
+
+$('shutter').onclick=()=>{
+ if(busy||!plan[shots.length])return;busy=true;
+ const vw=video.videoWidth,vh=video.videoHeight,f=Math.min(1,1280/Math.max(vw,vh));
+ const c=document.createElement('canvas');c.width=Math.round(vw*f);c.height=Math.round(vh*f);
+ c.getContext('2d').drawImage(video,0,0,c.width,c.height);
+ c.toBlob(blob=>{shots.push({blob,...plan[shots.length]});busy=false;navigator.vibrate&&navigator.vibrate(30);update()},'image/jpeg',.92);
+};
+$('undo').onclick=()=>{shots.pop();update()};
+$('fov').oninput=e=>$('fovv').textContent=e.target.value;
+
+/* Projection: visit every equirect pixel that one photo covers */
+function project(p,yaw,pitch,W,H,step,cb){
+ const long=Math.tan($('fov').value*RAD/2),m=Math.max(p.w,p.h),tx=long*p.w/m,ty=long*p.h/m;
+ const cy=Math.cos(yaw*RAD),sy=Math.sin(yaw*RAD),cp=Math.cos(pitch*RAD),sp=Math.sin(pitch*RAD);
+ const R=Math.atan(Math.hypot(tx,ty)),P=pitch*RAD;
+ const half=Math.abs(P)+R<Math.PI/2?Math.asin(Math.sin(R)/cp):Math.PI;
+ const y0=Math.max(0,Math.floor((.5-(P+R)/Math.PI)*H)),y1=Math.min(H,Math.ceil((.5-(P-R)/Math.PI)*H));
+ const x0=Math.floor((.5+(yaw*RAD-half)/(2*Math.PI))*W),x1=x0+Math.min(W,Math.ceil(half/Math.PI*W));
+ for(let y=y0;y<y1;y+=step){
+  const lat=(.5-(y+.5)/H)*Math.PI,cl=Math.cos(lat),dy=Math.sin(lat);
+  for(let x=x0;x<x1;x+=step){
+   const xx=((x%W)+W)%W,lon=((xx+.5)/W-.5)*2*Math.PI;
+   const dx=cl*Math.sin(lon),dz=cl*Math.cos(lon);
+   const side=dx*cy-dz*sy,fwd0=dx*sy+dz*cy;
+   const fwd=fwd0*cp+dy*sp,up=dy*cp-fwd0*sp;
+   if(fwd<=0)continue;
+   const u=side/fwd/tx,v=up/fwd/ty;
+   if(u<=-1||u>=1||v<=-1||v>=1)continue;
+   const q=(1-Math.abs(u))*(1-Math.abs(v));
+   const i=(((1-v)/2*p.h)|0)*p.w+(((u+1)/2*p.w)|0);
+   cb(y*W+xx,i*4,q*q*q+1e-6);
+  }
+ }
+}
+
+async function load(blob){
+ const img=await createImageBitmap(blob),c=document.createElement('canvas');
+ c.width=img.width;c.height=img.height;const g=c.getContext('2d',{willReadFrequently:true});g.drawImage(img,0,0);img.close();
+ return{w:c.width,h:c.height,d:g.getImageData(0,0,c.width,c.height).data};
+}
+const tick=()=>new Promise(r=>setTimeout(r));
+let pano;
+
+async function stitch(){
+ $('busy').classList.add('on');$('prog').value=0;
+ const W=4096,H=2048,w=512,h=256;
+ const acc=new Float32Array(W*H*4),low=new Float32Array(w*h),lw=new Float32Array(w*h);
+ for(let n=0;n<shots.length;n++){
+  const s=shots[n];$('status').textContent=`Stitching photo ${n+1} of ${shots.length}`;await tick();
+  const p=await load(s.blob),d=p.d,gray=i=>d[i]*.3+d[i+1]*.6+d[i+2]*.1;
+  /* small search around the guided angle to line up with photos already placed */
+  let best=Infinity,yaw=s.yaw,pitch=s.pitch;
+  if(n&&Math.abs(s.pitch)<90)for(let a=-8;a<=8;a+=2)for(let b=-6;b<=6;b+=2){
+   let c=0,sum=0,sq=0;
+   project(p,s.yaw+a,s.pitch+b,w,h,2,(o,i)=>{if(lw[o]){const e=gray(i)-low[o]/lw[o];c++;sum+=e;sq+=e*e}});
+   if(c<150)continue;
+   const score=(sq/c-(sum/c)**2)*(1+.01*Math.hypot(a,b));
+   if(score<best){best=score;yaw=s.yaw+a;pitch=s.pitch+b}
+  }
+  project(p,yaw,pitch,w,h,1,(o,i,q)=>{low[o]+=gray(i)*q;lw[o]+=q});
+  project(p,yaw,pitch,W,H,1,(o,i,q)=>{const k=o*4;acc[k]+=d[i]*q;acc[k+1]+=d[i+1]*q;acc[k+2]+=d[i+2]*q;acc[k+3]+=q});
+  $('prog').value=(n+1)/shots.length;
+ }
+ $('status').textContent='Finishing panorama';await tick();
+ pano=document.createElement('canvas');pano.width=W;pano.height=H;
+ const g=pano.getContext('2d'),out=g.createImageData(W,H),o=out.data;
+ for(let x=0;x<W;x++){
+  let last=-1;
+  for(let y=0;y<H;y++){
+   const i=(y*W+x)*4,q=acc[i+3];o[i+3]=255;
+   if(!q)continue;
+   for(let c=0;c<3;c++)o[i+c]=acc[i+c]/q;
+   /* fill the gap above this pixel from its edges */
+   for(let j=last+1;j<y;j++){const k=(j*W+x)*4,from=last<0||j-last>y-j?i:(last*W+x)*4;o.copyWithin(k,from,from+3)}
+   last=y;
+  }
+  if(last>=0)for(let j=last+1;j<H;j++)o.copyWithin((j*W+x)*4,(last*W+x)*4,(last*W+x)*4+3);
+ }
+ g.putImageData(out,0,0);
+ $('busy').classList.remove('on');show();
+}
+$('finish').onclick=()=>stitch().catch(e=>{$('busy').classList.remove('on');alert('Stitching failed: '+e.message+'. Close other tabs and try again.')});
+
+/* 3D viewer */
+let ren,mat,lon=180,lat=0;
+function show(){
+ $('view').classList.add('on');
+ if(!window.THREE){alert('The 3D viewer needs internet. You can still download the JPG.');return}
+ if(!ren){
+  ren=new THREE.WebGLRenderer();$('view').prepend(ren.domElement);
+  const scene=new THREE.Scene(),cam=new THREE.PerspectiveCamera(75,1,1,1100),geo=new THREE.SphereGeometry(500,64,40);
+  geo.scale(-1,1,1);mat=new THREE.MeshBasicMaterial();scene.add(new THREE.Mesh(geo,mat));
+  let px,py,down=false;const el=ren.domElement;
+  el.onpointerdown=e=>{down=true;px=e.clientX;py=e.clientY;el.setPointerCapture(e.pointerId)};
+  el.onpointerup=el.onpointercancel=()=>down=false;
+  el.onpointermove=e=>{if(!down)return;lon-=(e.clientX-px)*.15;lat=Math.max(-89,Math.min(89,lat+(e.clientY-py)*.15));px=e.clientX;py=e.clientY};
+  ren.setAnimationLoop(()=>{
+   if(el.width!==innerWidth||el.height!==innerHeight){ren.setSize(innerWidth,innerHeight);cam.aspect=innerWidth/innerHeight;cam.updateProjectionMatrix()}
+   cam.lookAt(Math.cos(lat*RAD)*Math.cos(lon*RAD),Math.sin(lat*RAD),Math.cos(lat*RAD)*Math.sin(lon*RAD));
+   ren.render(scene,cam);
+  });
+ }
+ if(mat.map)mat.map.dispose();
+ mat.map=new THREE.CanvasTexture(pano);mat.map.minFilter=THREE.LinearFilter;mat.needsUpdate=true;
+}
+$('back').onclick=()=>$('view').classList.remove('on');
+
+/* Photo Sphere XMP in a JPEG APP1 segment */
+function addGPano(jpg){
+ const tags={ProjectionType:'equirectangular',UsePanoramaViewer:'True',FullPanoWidthPixels:4096,FullPanoHeightPixels:2048,CroppedAreaImageWidthPixels:4096,CroppedAreaImageHeightPixels:2048,CroppedAreaLeftPixels:0,CroppedAreaTopPixels:0,PoseHeadingDegrees:0};
+ const xml='<?xpacket begin="\uFEFF" id="W5M0MpCehiHzreSzNTczkc9d"?><x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:GPano="http://ns.google.com/photos/1.0/panorama/" '+Object.entries(tags).map(([k,v])=>`GPano:${k}="${v}"`).join(' ')+'/></rdf:RDF></x:xmpmeta><?xpacket end="w"?>';
+ const body=new TextEncoder().encode('http://ns.adobe.com/xap/1.0/\0'+xml),len=body.length+2;
+ const at=jpg[2]===0xFF&&jpg[3]===0xE0?4+(jpg[4]<<8|jpg[5]):2;
+ return new Blob([jpg.subarray(0,at),new Uint8Array([0xFF,0xE1,len>>8,len&255]),body,jpg.subarray(at)],{type:'image/jpeg'});
+}
+$('dl').onclick=()=>pano.toBlob(async b=>{
+ const a=document.createElement('a');a.href=URL.createObjectURL(addGPano(new Uint8Array(await b.arrayBuffer())));
+ a.download=`PANO_${Date.now()}.jpg`;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),10000);
+},'image/jpeg',.92);
+
+addEventListener('beforeunload',e=>{if(shots.length)e.preventDefault()});
+start();
+</script>
+</body>
+</html>
