@@ -33,7 +33,7 @@ progress{width:80%;accent-color:#ffcb47}
 <header><div id="title">Sphere Camera</div><div id="hint">Hold your phone upright and allow camera access.</div></header>
 <div id="bar"><div id="fill"></div></div>
 <main><div id="frame"><video id="video" playsinline muted autoplay></video><canvas id="ghost"></canvas></div></main>
-<label>Lens angle (long side): <b id="fovv">68</b>°. Lower it if stitched objects repeat, raise it if they are cut off.<br><input id="fov" type="range" min="55" max="85" value="68"></label>
+<label>Lens angle (long side): <b id="fovv">68</b>°. Lower it if stitched objects repeat, raise it if they are cut off.<br><input id="fov" type="range" min="55" max="85" value="68"><br><span id="lockmsg">Exposure locks on your first shot.</span> <button id="unlock" style="padding:4px 10px;font-size:12px">Reset Lock</button></label>
 <footer><button id="undo" disabled>Undo Last</button><button id="shutter" aria-label="Take photo" disabled></button><button id="finish" disabled>Finish &amp; Stitch</button></footer>
 <div class="screen" id="busy"><div id="status">Stitching</div><progress id="prog" max="1" value="0"></progress></div>
 <div class="screen" id="view"><div><button id="back">Back to camera</button><button id="dl">Download 360 JPG</button></div></div>
@@ -110,8 +110,25 @@ function update(){
  if(video.videoWidth)drawGhost();
 }
 
-$('shutter').onclick=()=>{
+/* exposure, white balance and focus lock */
+let locked=false;
+const modes=[['exposureMode',['exposureTime','iso'],'exposure'],['whiteBalanceMode',['colorTemperature'],'white balance'],['focusMode',['focusDistance'],'focus']];
+async function setLock(on){
+ const t=video.srcObject.getVideoTracks()[0],caps=t.getCapabilities?t.getCapabilities():{},now=t.getSettings(),sets=[],done=[];
+ for(const[key,values,label]of modes){
+  const mode=on?'manual':'continuous';
+  if(!(caps[key]||[]).includes(mode))continue;
+  const c={[key]:mode};
+  if(on)for(const v of values)if(caps[v]&&now[v])c[v]=now[v];
+  try{await t.applyConstraints({advanced:[...sets,c]});sets.push(c);done.push(label)}catch(e){}
+ }
+ locked=on;
+ $('lockmsg').textContent=!on?'Lock reset. It locks again on your next shot.':done.length?'Locked: '+done.join(', ')+'.':'This camera does not allow locking.';
+}
+$('unlock').onclick=async()=>{if(!busy&&video.srcObject){busy=true;await setLock(false);busy=false}};
+$('shutter').onclick=async()=>{
  if(busy||!plan[shots.length])return;busy=true;
+ if(!locked){await setLock(true);await new Promise(r=>setTimeout(r,400))}
  const vw=video.videoWidth,vh=video.videoHeight,f=Math.min(1,1280/Math.max(vw,vh));
  const c=document.createElement('canvas');c.width=Math.round(vw*f);c.height=Math.round(vh*f);
  c.getContext('2d').drawImage(video,0,0,c.width,c.height);
@@ -138,9 +155,9 @@ function project(p,yaw,pitch,W,H,step,cb){
    if(fwd<=0)continue;
    const u=side/fwd/tx,v=up/fwd/ty;
    if(u<=-1||u>=1||v<=-1||v>=1)continue;
-   const q=(1-Math.abs(u))*(1-Math.abs(v));
+   const q=Math.min(1-Math.abs(u),1-Math.abs(v))/2+1e-6;
    const i=(((1-v)/2*p.h)|0)*p.w+(((u+1)/2*p.w)|0);
-   cb(y*W+xx,i*4,q*q+1e-6);
+   cb(y*W+xx,i*4,q);
   }
  }
 }
@@ -153,37 +170,54 @@ async function load(blob){
 const tick=()=>new Promise(r=>setTimeout(r));
 let pano;
 
+/* opacity of the new photo: an S-curve across a band about 13% of a frame wide */
+const BAND=.13;
+function seam(q,old){
+ if(!old)return 1;
+ const t=Math.max(0,Math.min(1,(q-old)/(2*BAND)+.5));
+ return t*t*t*(t*(t*6-15)+10)*Math.min(1,q/.03);
+}
 async function stitch(){
  $('busy').classList.add('on');$('prog').value=0;
- const W=4096,H=2048,w=512,h=256;
- const acc=new Float32Array(W*H*4),low=new Float32Array(w*h),lw=new Float32Array(w*h);
+ const W=4096,H=2048,w=1024,h=512;
+ const low=new Float32Array(w*h),lq=new Float32Array(w*h),best=new Float32Array(W*H);
+ pano=document.createElement('canvas');pano.width=W;pano.height=H;
+ const g=pano.getContext('2d'),out=g.createImageData(W,H),o=out.data;
  for(let n=0;n<shots.length;n++){
   const s=shots[n];$('status').textContent=`Stitching photo ${n+1} of ${shots.length}`;await tick();
   const p=await load(s.blob),d=p.d,gray=i=>d[i]*.3+d[i+1]*.6+d[i+2]*.1;
-  /* small search around the guided angle to line up with photos already placed */
-  let best=Infinity,yaw=s.yaw,pitch=s.pitch;
-  if(n&&Math.abs(s.pitch)<90)for(let a=-8;a<=8;a+=2)for(let b=-6;b<=6;b+=2){
-   let c=0,sum=0,sq=0;
-   project(p,s.yaw+a,s.pitch+b,w,h,2,(o,i)=>{if(lw[o]){const e=gray(i)-low[o]/lw[o];c++;sum+=e;sq+=e*e}});
-   if(c<150)continue;
-   const score=(sq/c-(sum/c)**2)*(1+.01*Math.hypot(a,b));
-   if(score<best){best=score;yaw=s.yaw+a;pitch=s.pitch+b}
+  let yaw=s.yaw,pitch=s.pitch;
+  /* align on the whole overlap: coarse search, then fine */
+  if(n&&Math.abs(s.pitch)<90)for(const[range,inc,step]of[[8,2,4],[1.5,.5,2]]){
+   const cy=yaw,cp=pitch;let min=Infinity;
+   for(let a=-range;a<=range;a+=inc)for(let b=-range;b<=range;b+=inc){
+    let c=0,sum=0,sq=0;
+    project(p,cy+a,cp+b,w,h,step,(k,i)=>{if(lq[k]){const e=gray(i)-low[k];c++;sum+=e;sq+=e*e}});
+    if(c<150)continue;
+    const score=(sq/c-(sum/c)**2)*(1+.01*Math.hypot(cy+a-s.yaw,cp+b-s.pitch));
+    if(score<min){min=score;yaw=cy+a;pitch=cp+b}
+   }
   }
-  project(p,yaw,pitch,w,h,1,(o,i,q)=>{low[o]+=gray(i)*q;lw[o]+=q});
-  project(p,yaw,pitch,W,H,1,(o,i,q)=>{const k=o*4;acc[k]+=d[i]*q;acc[k+1]+=d[i+1]*q;acc[k+2]+=d[i+2]*q;acc[k+3]+=q});
+  /* match brightness to what is already placed, ignoring clipped pixels */
+  let before=0,mine=0;
+  project(p,yaw,pitch,w,h,2,(k,i)=>{const l=gray(i);if(lq[k]&&l>8&&l<247&&low[k]>8&&low[k]<247){before+=low[k];mine+=l}});
+  const gain=mine?Math.max(.75,Math.min(1.33,before/mine)):1;
+  for(let i=0;i<d.length;i+=4){d[i]*=gain;d[i+1]*=gain;d[i+2]*=gain}
+  project(p,yaw,pitch,w,h,1,(k,i,q)=>{low[k]+=(gray(i)-low[k])*seam(q,lq[k]);if(q>lq[k])lq[k]=q});
+  project(p,yaw,pitch,W,H,1,(k,i,q)=>{
+   const a=seam(q,best[k]),j=k*4;
+   if(a)for(let c=0;c<3;c++)o[j+c]+=(d[i+c]-o[j+c])*a;
+   if(q>best[k])best[k]=q;
+  });
   $('prog').value=(n+1)/shots.length;
  }
  $('status').textContent='Finishing panorama';await tick();
- pano=document.createElement('canvas');pano.width=W;pano.height=H;
- const g=pano.getContext('2d'),out=g.createImageData(W,H),o=out.data;
  for(let x=0;x<W;x++){
   let last=-1;
   for(let y=0;y<H;y++){
-   const i=(y*W+x)*4,q=acc[i+3];o[i+3]=255;
-   if(!q)continue;
-   for(let c=0;c<3;c++)o[i+c]=acc[i+c]/q;
-   /* fill the gap above this pixel from its edges */
-   for(let j=last+1;j<y;j++){const k=(j*W+x)*4,from=last<0||j-last>y-j?i:(last*W+x)*4;o.copyWithin(k,from,from+3)}
+   const i=(y*W+x)*4;o[i+3]=255;
+   if(!best[y*W+x])continue;
+   for(let j=last+1;j<y;j++){const from=last<0||j-last>y-j?i:(last*W+x)*4;o.copyWithin((j*W+x)*4,from,from+3);o[(j*W+x)*4+3]=255}
    last=y;
   }
   if(last>=0)for(let j=last+1;j<H;j++)o.copyWithin((j*W+x)*4,(last*W+x)*4,(last*W+x)*4+3);
