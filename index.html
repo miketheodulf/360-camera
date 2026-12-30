@@ -32,8 +32,8 @@ progress{width:80%;accent-color:#ffcb47}
 <body>
 <header><div id="title">Sphere Camera</div><div id="hint">Hold your phone upright and allow camera access.</div></header>
 <div id="bar"><div id="fill"></div></div>
-<main><div id="frame"><video id="video" playsinline muted autoplay></video><canvas id="ghost"></canvas><div id="tilt" style="position:absolute;left:8px;right:8px;top:8px;padding:8px;border-radius:8px;background:#000a;text-align:center;font-weight:700" hidden></div></div></main>
-<label><details><summary>Advanced: lens width (leave as is unless a ring will not close)</summary>Lens angle: <b id="fovv">63</b>°. Lower it if stitched objects repeat, raise it if they are cut off.<br><input id="fov" type="range" min="55" max="85" value="63"></details><span id="lockmsg">Color locks on your first shot.</span> <button id="unlock" style="padding:4px 10px;font-size:12px">Reset Lock</button></label>
+<main><div id="frame"><video id="video" playsinline muted autoplay></video><canvas id="ghost"></canvas><canvas id="track" width="300" height="400"></canvas><div id="tilt" style="position:absolute;left:8px;right:8px;top:8px;padding:8px;border-radius:8px;background:#000a;text-align:center;font-weight:700" hidden></div></div></main>
+<label><details><summary>Advanced: lens width (leave as is unless a ring will not close)</summary>Lens angle: <b id="fovv">63</b>°. Lower it if stitched objects repeat, raise it if they are cut off.<br><input id="fov" type="range" min="55" max="85" value="63"></details><span id="lockmsg">Color locks on your first shot.</span> <button id="unlock" style="padding:4px 10px;font-size:12px">Reset Lock</button> <button id="mode" style="padding:4px 10px;font-size:12px">Mode: Manual</button><br><span id="trackmsg"></span></label>
 <footer><button id="undo" disabled>Undo Last</button><button id="shutter" aria-label="Take photo" disabled></button><button id="finish" disabled>Finish &amp; Stitch</button></footer>
 <div class="screen" id="busy"><div id="status">Stitching</div><progress id="prog" max="1" value="0"></progress></div>
 <div class="screen" id="view"><div><button id="back">Back to camera</button><button id="dl">Download 360 JPG</button></div></div>
@@ -77,6 +77,7 @@ async function drawGhost(){
   const inner=Math.abs(s.pitch)===70?Math.sign(s.pitch)*40:0;
   use.unshift(...shots.filter(t=>t.pitch===inner).sort((a,b)=>gap(a.yaw-s.yaw)-gap(b.yaw-s.yaw)).slice(0,2));
  }
+ if(s.i&&s.n-s.i<=2){const first=shots[k-s.i];if(!use.includes(first))use.push(first)}
  const src=await Promise.all(use.map(async t=>({...await load(t.blob),yaw:t.yaw,pitch:t.tilt??t.pitch})));
  if(shots.length!==k)return;
  const long=Math.tan($('fov').value*RAD/2),m=Math.max(gw,gh),tx=long*gw/m,ty=long*gh/m;
@@ -98,7 +99,7 @@ async function drawGhost(){
  g.putImageData(out,0,0);
  /* guide dots along the ghost edge */
  g.fillStyle='#ffcb47';
- for(let y=12;y<gh;y+=32)for(let x=1;x<gw;x++)if(o[(y*gw+x-1)*4+3]&&!o[(y*gw+x)*4+3]){g.beginPath();g.arc(x,y,3,0,7);g.fill()}
+ for(let y=12;y<gh;y+=32)for(let x=1;x<gw;x++)if(!o[(y*gw+x-1)*4+3]!==!o[(y*gw+x)*4+3]){g.beginPath();g.arc(x,y,3,0,7);g.fill()}
  if(s.i){g.font='bold 40px sans-serif';g.fillText('→',gw-52,gh/2)}
 }
 
@@ -151,9 +152,9 @@ $('shutter').onclick=async()=>{
  const vw=video.videoWidth,vh=video.videoHeight,f=Math.min(1,1280/Math.max(vw,vh));
  const c=document.createElement('canvas');c.width=Math.round(vw*f);c.height=Math.round(vh*f);
  c.getContext('2d').drawImage(video,0,0,c.width,c.height);
- c.toBlob(blob=>{const t=plan[shots.length];shots.push({blob,...t,tilt:tiltNow!==null&&Math.abs(tiltNow-t.pitch)<15?tiltNow:null});busy=false;navigator.vibrate&&navigator.vibrate(30);update()},'image/jpeg',.92);
+ c.toBlob(blob=>{const t=plan[shots.length];shots.push({blob,...t,tilt:tiltNow!==null&&Math.abs(tiltNow-t.pitch)<15?tiltNow:null});trackReset(t.yaw);busy=false;navigator.vibrate&&navigator.vibrate(30);update()},'image/jpeg',.92);
 };
-$('undo').onclick=()=>{shots.pop();update()};
+$('undo').onclick=()=>{const r=shots.pop();if(r)trackReset(r.yaw);update()};
 $('fov').oninput=e=>{$('fovv').textContent=e.target.value;update()};
 
 /* Projection: visit every equirect pixel that one photo covers */
@@ -292,6 +293,53 @@ $('dl').onclick=()=>pano.toBlob(async b=>{
 },'image/jpeg',.92);
 
 addEventListener('beforeunload',e=>{if(shots.length)e.preventDefault()});
+/* visual pan tracking on a small grayscale grid */
+const TW=96,TH=128,small=document.createElement('canvas');small.width=TW;small.height=TH;
+const sg=small.getContext('2d',{willReadFrequently:true});
+let tracking=false,key=null,baseYaw=0,basePitch=0,badFrames=0,lost=false;
+function trackReset(yaw){baseYaw=yaw;basePitch=shots.length?shots[shots.length-1].pitch:0;key=null;badFrames=0;lost=false}
+$('mode').onclick=()=>{tracking=!tracking;$('mode').textContent='Mode: '+(tracking?'Tracking':'Manual');
+ /* switching mid-ring needs a new photo before positions are known */
+ key=null;badFrames=0;lost=false;if(shots.length)trackReset(shots[shots.length-1].yaw);
+ $('trackmsg').textContent=tracking&&''};
+function grab(){
+ sg.drawImage(video,0,0,TW,TH);const d=sg.getImageData(0,0,TW,TH).data,a=new Float32Array(TW*TH);
+ for(let i=0;i<a.length;i++)a[i]=d[i*4]*.3+d[i*4+1]*.6+d[i*4+2]*.1;return a;
+}
+function match(a,b){
+ const R=10,cost=(dx,dy)=>{let n=0,m=0,q=0;for(let y=R;y<TH-R;y+=3)for(let x=R;x<TW-R;x+=3){const e=a[y*TW+x]-b[(y+dy)*TW+x+dx];n++;m+=e;q+=e*e}return q/n-(m/n)**2};
+ let best=Infinity,bx=0,by=0;
+ for(let dy=-R;dy<=R;dy++)for(let dx=-R;dx<=R;dx++){const c=cost(dx,dy);if(c<best){best=c;bx=dx;by=dy}}
+ const edge=Math.abs(bx)===R||Math.abs(by)===R;
+ const sub=(l,r)=>{const den=l-2*best+r;return den>0?(l-r)/(2*den):0};
+ let detail=0;for(let y=1;y<TH;y+=3)for(let x=1;x<TW;x+=3)detail+=Math.abs(a[y*TW+x]-a[y*TW+x-1])+Math.abs(a[y*TW+x]-a[y*TW+x-TW]);
+ detail/=(TW/3)*(TH/3);
+ return{dx:edge?bx:bx+sub(cost(bx-1,by),cost(bx+1,by)),dy:edge?by:by+sub(cost(bx,by-1),cost(bx,by+1)),ok:!edge&&detail>5&&best<500};
+}
+setInterval(()=>{
+ const c=$('track'),g=c.getContext('2d');c.height=Math.round(300*(video.videoHeight/video.videoWidth||4/3));
+ const w=c.width,h=c.height,s=plan[shots.length];
+ if(!tracking||!s||!video.videoWidth||$('view').classList.contains('on')||$('busy').classList.contains('on'))return;
+ const bw=w*.3,bh=h*.3;g.lineWidth=4;g.strokeStyle='#fff';g.strokeRect((w-bw)/2,(h-bh)/2,bw,bh);
+ if(!shots.length){$('trackmsg').textContent='Take the first photo to start tracking.';return}
+ if(Math.abs(s.pitch)===70){$('trackmsg').textContent='Top and bottom shots: use the ghost and tilt label.';key=null;return}
+ const long=Math.tan($('fov').value*RAD/2),m=Math.max(video.videoWidth,video.videoHeight),tx=long*video.videoWidth/m,ty=long*video.videoHeight/m;
+ const now=grab();if(!key)key=now;
+ const r=match(now,key),pitchNow=tiltNow??basePitch;
+ const dyaw=Math.atan(r.dx*2*tx/TW)/RAD/Math.max(.5,Math.cos(pitchNow*RAD)),dpit=-Math.atan(r.dy*2*ty/TH)/RAD;
+ badFrames=r.ok?0:badFrames+1;if(badFrames>12)lost=true;
+ if(lost){$('trackmsg').textContent='Tracking lost (plain wall or fast turn). Use the ghost for this shot, or switch to Manual.';return}
+ if(!r.ok)return;
+ const yaw=baseYaw+dyaw,pit=tiltNow??basePitch+dpit;
+ if(Math.abs(r.dx)>4||Math.abs(r.dy)>4){baseYaw=yaw;basePitch+=dpit;key=now}
+ const ey=((s.yaw-yaw+540)%360)-180,ep=s.pitch-pit,good=Math.abs(ey)<2.5&&Math.abs(ep)<4;
+ const clamp=v=>Math.max(-.5,Math.min(.5,v));
+ const x=w*(.5+clamp(Math.tan(Math.max(-60,Math.min(60,ey*Math.cos(pit*RAD)))*RAD)/(2*tx)));
+ const y=h*(.5-clamp(Math.tan(Math.max(-60,Math.min(60,ep))*RAD)/(2*ty)));
+ g.strokeStyle=good?'#5ee08a':'#ffcb47';g.strokeRect(x-bw/2,y-bh/2,bw,bh);
+ $('trackmsg').textContent=good?'✓ Hold still and take the photo.':'Move until the yellow box sits on the white frame.';
+},80);
+
 start();
 </script>
 </body>
