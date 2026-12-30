@@ -32,8 +32,8 @@ progress{width:80%;accent-color:#ffcb47}
 <body>
 <header><div id="title">Sphere Camera</div><div id="hint">Hold your phone upright and allow camera access.</div></header>
 <div id="bar"><div id="fill"></div></div>
-<main><div id="frame"><video id="video" playsinline muted autoplay></video><canvas id="ghost"></canvas></div></main>
-<label>Lens angle (long side): <b id="fovv">68</b>°. Lower it if stitched objects repeat, raise it if they are cut off.<br><input id="fov" type="range" min="55" max="85" value="68"><br><span id="lockmsg">Color and focus lock on your first shot.</span> <button id="unlock" style="padding:4px 10px;font-size:12px">Reset Lock</button></label>
+<main><div id="frame"><video id="video" playsinline muted autoplay></video><canvas id="ghost"></canvas><div id="tilt" style="position:absolute;left:8px;right:8px;top:8px;padding:8px;border-radius:8px;background:#000a;text-align:center;font-weight:700" hidden></div></div></main>
+<label><details><summary>Advanced: lens width (leave as is unless a ring will not close)</summary>Lens angle: <b id="fovv">67</b>°. Lower it if stitched objects repeat, raise it if they are cut off.<br><input id="fov" type="range" min="55" max="85" value="67"></details><span id="lockmsg">Color locks on your first shot.</span> <button id="unlock" style="padding:4px 10px;font-size:12px">Reset Lock</button></label>
 <footer><button id="undo" disabled>Undo Last</button><button id="shutter" aria-label="Take photo" disabled></button><button id="finish" disabled>Finish &amp; Stitch</button></footer>
 <div class="screen" id="busy"><div id="status">Stitching</div><progress id="prog" max="1" value="0"></progress></div>
 <div class="screen" id="view"><div><button id="back">Back to camera</button><button id="dl">Download 360 JPG</button></div></div>
@@ -62,39 +62,58 @@ function fit(){if(!video.videoWidth)return;const box=frame.parentElement,a=video
 const h=Math.min(box.clientHeight-16,(box.clientWidth-16)/a);frame.style.height=h+'px';frame.style.width=h*a+'px'}
 addEventListener('resize',()=>{fit();update()});
 async function start(){
- try{video.srcObject=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:'environment'},width:{ideal:1280},height:{ideal:720}}});
+ try{video.srcObject=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:'environment'},width:{ideal:1440},height:{ideal:1080},aspectRatio:{ideal:4/3}}});
  video.onloadedmetadata=()=>{fit();$('shutter').disabled=false;update()};}
  catch(e){$('hint').textContent='Camera unavailable. Open this page over https in Chrome, allow the camera, then reload.'}
 }
 
 async function drawGhost(){
- const w=ghost.width=video.videoWidth,h=ghost.height=video.videoHeight,g=ghost.getContext('2d');
- const k=shots.length,s=plan[k];if(!s||!k||Math.abs(s.pitch)===90)return;
- const long=Math.tan($('fov').value*RAD/2),m=Math.max(w,h);
- const hf=2*Math.atan(long*w/m)/RAD,vf=2*Math.atan(long*h/m)/RAD;
- const gap=a=>((a+540)%360)-180;
- /* nearest center-ring photo, for the row seam */
- let c=null;if(s.pitch)for(const t of shots)if(!t.pitch&&(!c||Math.abs(gap(t.yaw-s.yaw))<Math.abs(gap(c.yaw-s.yaw))))c=t;
- const side=s.i?await createImageBitmap(shots[k-1].blob):null;
- const row=c?await createImageBitmap(c.blob):null;
+ const k=shots.length,s=plan[k],g=ghost.getContext('2d');
+ const gw=ghost.width=240,gh=ghost.height=Math.round(240*video.videoHeight/video.videoWidth);
+ if(!s||!k)return;
+ const gap=a=>Math.abs(((a+540)%360)-180);
+ const use=[shots[k-1]];
+ if(s.pitch&&Math.abs(s.pitch)<90){
+  const c=shots.filter(t=>!t.pitch).sort((a,b)=>gap(a.yaw-s.yaw)-gap(b.yaw-s.yaw))[0];
+  if(c)use.unshift(c);
+ }
+ const src=await Promise.all(use.map(async t=>({...await load(t.blob),yaw:t.yaw,pitch:t.tilt??t.pitch})));
  if(shots.length!==k)return;
- g.fillStyle=g.strokeStyle='#ffcb47';g.lineWidth=w*.008;
- const dot=(x,y)=>{g.beginPath();g.arc(x,y,w*.012,0,7);g.fill()};
- if(row){
-  const f=Math.max(.25,Math.min(.5,1-Math.abs(s.pitch)/vf)),up=s.pitch>0;
-  g.globalAlpha=.28;
-  g.drawImage(row,0,up?0:row.height*(1-f),row.width,row.height*f,gap(c.yaw-s.yaw)/hf*w,up?h*(1-f):0,w,h*f);
-  g.globalAlpha=.8;for(let j=1;j<5;j++)dot(w*j/5,up?h*(1-f):h*f);
-  row.close();
+ const long=Math.tan($('fov').value*RAD/2),m=Math.max(gw,gh),tx=long*gw/m,ty=long*gh/m;
+ const basis=p=>{const a=p.yaw*RAD,b=p.pitch*RAD;return[[Math.sin(a)*Math.cos(b),Math.sin(b),Math.cos(a)*Math.cos(b)],[Math.cos(a),0,-Math.sin(a)],[-Math.sin(a)*Math.sin(b),Math.cos(b),-Math.cos(a)*Math.sin(b)]]};
+ const dot3=(a,b)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
+ const[F,R,U]=basis(s);for(const p of src)p.b=basis(p);
+ const out=g.createImageData(gw,gh),o=out.data;
+ for(let y=0;y<gh;y++)for(let x=0;x<gw;x++){
+  const u=((x+.5)/gw*2-1)*tx,v=(1-(y+.5)/gh*2)*ty,d=[0,1,2].map(i=>F[i]+u*R[i]+v*U[i]);
+  for(const p of src){
+   const f=dot3(d,p.b[0]);if(f<=0)continue;
+   const a=dot3(d,p.b[1])/f/tx,b=dot3(d,p.b[2])/f/ty;
+   if(Math.abs(a)>=1||Math.abs(b)>=1)continue;
+   const i=((((1-b)/2*p.h)|0)*p.w+(((a+1)/2*p.w)|0))*4,j=(y*gw+x)*4;
+   for(let c=0;c<3;c++)o[j+c]=p.d[i+c];
+   o[j+3]=110;
+  }
  }
- if(side){
-  const f=Math.max(.35,Math.min(.5,1-360/s.n*Math.cos(s.pitch*RAD)/hf));
-  g.globalAlpha=.45;g.drawImage(side,side.width*(1-f),0,side.width*f,side.height,0,0,w*f,h);g.globalAlpha=1;
-  for(let j=1;j<5;j++)dot(w*f,h*j/5);
-  for(const y of[h*.4,h*.6]){g.beginPath();g.moveTo(w*.78,y);g.lineTo(w*.58,y);g.lineTo(w*.64,y-w*.04);g.moveTo(w*.58,y);g.lineTo(w*.64,y+w*.04);g.stroke()}
-  side.close();
- }
+ g.putImageData(out,0,0);
+ /* guide dots along the ghost edge */
+ g.fillStyle='#ffcb47';
+ for(let y=12;y<gh;y+=32)for(let x=1;x<gw;x++)if(o[(y*gw+x-1)*4+3]&&!o[(y*gw+x)*4+3]){g.beginPath();g.arc(x,y,3,0,7);g.fill()}
+ if(s.i&&Math.abs(s.pitch)<90){g.font='bold 40px sans-serif';g.fillText('→',gw-52,gh/2)}
 }
+
+/* live tilt from the accelerometer (no gyroscope needed) */
+let tiltNow=null,roll=0;
+addEventListener('devicemotion',e=>{
+ const a=e.accelerationIncludingGravity;if(!a||a.z==null)return;
+ const n=Math.hypot(a.x,a.y,a.z);if(!n)return;
+ const p=Math.asin(Math.max(-1,Math.min(1,-a.z/n)))/RAD;
+ tiltNow=tiltNow===null?p:tiltNow*.8+p*.2;roll=Math.atan2(a.x,a.y)/RAD;
+ const s=plan[shots.length],el=$('tilt');el.hidden=!s;if(!s)return;
+ const off=s.pitch-tiltNow,crooked=Math.abs(tiltNow)<60&&Math.abs(roll)>6;
+ el.textContent=Math.abs(off)>5?`Tilt ${off>0?'up ▲':'down ▼'} ${Math.round(Math.abs(off))}°`:crooked?'Hold the phone straight':'✓ Tilt is good';
+ el.style.color=Math.abs(off)>5||crooked?'#ffcb47':'#5ee08a';
+});
 
 function update(){
  const k=shots.length,s=plan[k];
@@ -104,7 +123,7 @@ function update(){
  else{$('title').textContent=`${s.name}: ${s.i+1} of ${s.n}`;
  let t;
  if(Math.abs(s.pitch)===90){const d=s.pitch>0?'up':'down';t=s.i?`Turn your body 90° right, keep the phone upright in your hands, and point straight ${d} again.`:`Face your start direction and point straight ${d}.`}
- else if(s.i===0)t=!k?'Hold the phone level. This is your start direction.':`Face your start direction and tilt ${s.pitch>0?'up':'down'} 40°. Match the faint center-ring strip.`;
+ else if(s.i===0)t=!k?'Hold the phone level. This is your start direction.':`Face your start direction and tilt ${s.pitch>0?'up':'down'} 40°. Line up the faint center-ring picture.`;
  else t=`Turn right about ${Math.round(360/s.n)}° until the scene matches the ghost. Keep the lens in the same spot.`;
  $('hint').textContent=t;}
  if(video.videoWidth)drawGhost();
@@ -112,7 +131,7 @@ function update(){
 
 /* white balance and focus lock; exposure stays automatic because manual mode darkens many phones */
 let locked=false;
-const modes=[['whiteBalanceMode',['colorTemperature'],'white balance'],['focusMode',['focusDistance'],'focus']];
+const modes=[['whiteBalanceMode',['colorTemperature'],'white balance']];
 async function setLock(on){
  const t=video.srcObject.getVideoTracks()[0],caps=t.getCapabilities?t.getCapabilities():{},now=t.getSettings(),sets=[],done=[];
  for(const[key,values,label]of modes){
@@ -132,7 +151,7 @@ $('shutter').onclick=async()=>{
  const vw=video.videoWidth,vh=video.videoHeight,f=Math.min(1,1280/Math.max(vw,vh));
  const c=document.createElement('canvas');c.width=Math.round(vw*f);c.height=Math.round(vh*f);
  c.getContext('2d').drawImage(video,0,0,c.width,c.height);
- c.toBlob(blob=>{shots.push({blob,...plan[shots.length]});busy=false;navigator.vibrate&&navigator.vibrate(30);update()},'image/jpeg',.92);
+ c.toBlob(blob=>{const t=plan[shots.length];shots.push({blob,...t,tilt:tiltNow!==null&&Math.abs(tiltNow-t.pitch)<15?tiltNow:null});busy=false;navigator.vibrate&&navigator.vibrate(30);update()},'image/jpeg',.92);
 };
 $('undo').onclick=()=>{shots.pop();update()};
 $('fov').oninput=e=>{$('fovv').textContent=e.target.value;update()};
@@ -183,21 +202,25 @@ async function stitch(){
  const low=new Float32Array(w*h),lq=new Float32Array(w*h),best=new Float32Array(W*H);
  pano=document.createElement('canvas');pano.width=W;pano.height=H;
  const g=pano.getContext('2d'),out=g.createImageData(W,H),o=out.data;
+ let drift=0;
  for(let n=0;n<shots.length;n++){
   const s=shots[n];$('status').textContent=`Stitching photo ${n+1} of ${shots.length}`;await tick();
   const p=await load(s.blob),d=p.d,gray=i=>d[i]*.3+d[i+1]*.6+d[i+2]*.1;
-  let yaw=s.yaw,pitch=s.pitch;
+  if(!s.i)drift=0;
+  const pole=Math.abs(s.pitch)===90,base=s.yaw+drift;
+  let yaw=base,pitch=s.tilt??s.pitch;
   /* align on the whole overlap: coarse search, then fine */
-  if(n&&Math.abs(s.pitch)<90)for(const[range,inc,step]of[[8,2,4],[1.5,.5,2]]){
+  if(n)for(const[ry,rp,inc,step]of pole?[[30,9,6,4],[4,3,1,2]]:[[12,6,2,4],[1.5,1.5,.5,2]]){
    const cy=yaw,cp=pitch;let min=Infinity;
-   for(let a=-range;a<=range;a+=inc)for(let b=-range;b<=range;b+=inc){
+   for(let a=-ry;a<=ry;a+=inc)for(let b=-rp;b<=rp;b+=pole?inc/2:inc){
     let c=0,sum=0,sq=0;
     project(p,cy+a,cp+b,w,h,step,(k,i)=>{if(lq[k]){const e=gray(i)-low[k];c++;sum+=e;sq+=e*e}});
     if(c<150)continue;
-    const score=(sq/c-(sum/c)**2)*(1+.01*Math.hypot(cy+a-s.yaw,cp+b-s.pitch));
+    const score=(sq/c-(sum/c)**2)*(1+(pole?.002:.01)*Math.hypot(cy+a-base,cp+b-(s.tilt??s.pitch)));
     if(score<min){min=score;yaw=cy+a;pitch=cp+b}
    }
   }
+  if(!pole)drift=yaw-s.yaw;
   /* match brightness to what is already placed, ignoring clipped pixels */
   let before=0,mine=0;
   project(p,yaw,pitch,w,h,2,(k,i)=>{const l=gray(i);if(lq[k]&&l>8&&l<247&&low[k]>8&&low[k]<247){before+=low[k];mine+=l}});
@@ -212,15 +235,19 @@ async function stitch(){
   $('prog').value=(n+1)/shots.length;
  }
  $('status').textContent='Finishing panorama';await tick();
+ /* close only small gaps; leave uncovered areas plain instead of smearing */
  for(let x=0;x<W;x++){
   let last=-1;
-  for(let y=0;y<H;y++){
-   const i=(y*W+x)*4;o[i+3]=255;
-   if(!best[y*W+x])continue;
-   for(let j=last+1;j<y;j++){const from=last<0||j-last>y-j?i:(last*W+x)*4;o.copyWithin((j*W+x)*4,from,from+3);o[(j*W+x)*4+3]=255}
+  for(let y=0;y<=H;y++){
+   if(y<H&&!best[y*W+x])continue;
+   const small=last>=0&&y<H&&y-last<40;
+   for(let j=last+1;j<y;j++){
+    const k=(j*W+x)*4;
+    for(let c=0;c<3;c++)o[k+c]=small?o[(last*W+x)*4+c]+(o[(y*W+x)*4+c]-o[(last*W+x)*4+c])*(j-last)/(y-last):60;
+   }
    last=y;
   }
-  if(last>=0)for(let j=last+1;j<H;j++)o.copyWithin((j*W+x)*4,(last*W+x)*4,(last*W+x)*4+3);
+  for(let y=0;y<H;y++)o[(y*W+x)*4+3]=255;
  }
  g.putImageData(out,0,0);
  $('busy').classList.remove('on');show();
