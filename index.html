@@ -33,7 +33,7 @@ progress{width:80%;accent-color:#ffcb47}
 <header><div id="title">Sphere Camera</div><div id="hint">Hold your phone upright and allow camera access.</div></header>
 <div id="bar"><div id="fill"></div></div>
 <main><div id="frame"><video id="video" playsinline muted autoplay></video><canvas id="ghost"></canvas><div id="tilt" style="position:absolute;left:8px;right:8px;top:8px;padding:8px;border-radius:8px;background:#000a;text-align:center;font-weight:700" hidden></div></div></main>
-<label><details><summary>Advanced: lens width (leave as is unless a ring will not close)</summary>Lens angle: <b id="fovv">67</b>°. Lower it if stitched objects repeat, raise it if they are cut off.<br><input id="fov" type="range" min="55" max="85" value="67"></details><span id="lockmsg">Color locks on your first shot.</span> <button id="unlock" style="padding:4px 10px;font-size:12px">Reset Lock</button></label>
+<label><details><summary>Advanced: lens width (leave as is unless a ring will not close)</summary>Lens angle: <b id="fovv">63</b>°. Lower it if stitched objects repeat, raise it if they are cut off.<br><input id="fov" type="range" min="55" max="85" value="63"></details><span id="lockmsg">Color locks on your first shot.</span> <button id="unlock" style="padding:4px 10px;font-size:12px">Reset Lock</button></label>
 <footer><button id="undo" disabled>Undo Last</button><button id="shutter" aria-label="Take photo" disabled></button><button id="finish" disabled>Finish &amp; Stitch</button></footer>
 <div class="screen" id="busy"><div id="status">Stitching</div><progress id="prog" max="1" value="0"></progress></div>
 <div class="screen" id="view"><div><button id="back">Back to camera</button><button id="dl">Download 360 JPG</button></div></div>
@@ -54,8 +54,8 @@ for(const[rel,href]of[['manifest','data:application/manifest+json,'+encodeURICom
 /* Shot plan */
 const plan=[];
 const ring=(name,n,pitch)=>{for(let i=0;i<n;i++)plan.push({name,i,n,pitch,yaw:i*360/n})};
-ring('Center ring',14,0);ring('Upper ring',12,40);ring('Lower ring',12,-40);
-for(const[name,pitch]of[['Top',90],['Bottom',-90]])for(let i=0;i<2;i++)plan.push({name,i,n:2,pitch,yaw:i*90});
+ring('Center ring',15,0);ring('Upper ring',12,40);ring('Lower ring',12,-40);
+for(const[name,pitch]of[['Top',70],['Bottom',-70]])for(let i=0;i<4;i++)plan.push({name,i,n:4,pitch,yaw:i*90});
 let shots=[],busy=false;
 
 function fit(){if(!video.videoWidth)return;const box=frame.parentElement,a=video.videoWidth/video.videoHeight;
@@ -73,9 +73,9 @@ async function drawGhost(){
  if(!s||!k)return;
  const gap=a=>Math.abs(((a+540)%360)-180);
  const use=[shots[k-1]];
- if(s.pitch&&Math.abs(s.pitch)<90){
-  const c=shots.filter(t=>!t.pitch).sort((a,b)=>gap(a.yaw-s.yaw)-gap(b.yaw-s.yaw))[0];
-  if(c)use.unshift(c);
+ if(s.pitch){
+  const inner=Math.abs(s.pitch)===70?Math.sign(s.pitch)*40:0;
+  use.unshift(...shots.filter(t=>t.pitch===inner).sort((a,b)=>gap(a.yaw-s.yaw)-gap(b.yaw-s.yaw)).slice(0,2));
  }
  const src=await Promise.all(use.map(async t=>({...await load(t.blob),yaw:t.yaw,pitch:t.tilt??t.pitch})));
  if(shots.length!==k)return;
@@ -99,7 +99,7 @@ async function drawGhost(){
  /* guide dots along the ghost edge */
  g.fillStyle='#ffcb47';
  for(let y=12;y<gh;y+=32)for(let x=1;x<gw;x++)if(o[(y*gw+x-1)*4+3]&&!o[(y*gw+x)*4+3]){g.beginPath();g.arc(x,y,3,0,7);g.fill()}
- if(s.i&&Math.abs(s.pitch)<90){g.font='bold 40px sans-serif';g.fillText('→',gw-52,gh/2)}
+ if(s.i){g.font='bold 40px sans-serif';g.fillText('→',gw-52,gh/2)}
 }
 
 /* live tilt from the accelerometer (no gyroscope needed) */
@@ -122,7 +122,7 @@ function update(){
  if(!s){$('title').textContent=`All ${plan.length} photos taken`;$('hint').textContent='Tap Finish & Stitch.';}
  else{$('title').textContent=`${s.name}: ${s.i+1} of ${s.n}`;
  let t;
- if(Math.abs(s.pitch)===90){const d=s.pitch>0?'up':'down';t=s.i?`Turn your body 90° right, keep the phone upright in your hands, and point straight ${d} again.`:`Face your start direction and point straight ${d}.`}
+ if(Math.abs(s.pitch)===70)t=`${s.i?'Turn your body 90° right':'Face your start direction'}, then tilt ${s.pitch>0?'up':'down'} 70°.`;
  else if(s.i===0)t=!k?'Hold the phone level. This is your start direction.':`Face your start direction and tilt ${s.pitch>0?'up':'down'} 40°. Line up the faint center-ring picture.`;
  else t=`Turn right about ${Math.round(360/s.n)}° until the scene matches the ghost. Keep the lens in the same spot.`;
  $('hint').textContent=t;}
@@ -207,16 +207,16 @@ async function stitch(){
   const s=shots[n];$('status').textContent=`Stitching photo ${n+1} of ${shots.length}`;await tick();
   const p=await load(s.blob),d=p.d,gray=i=>d[i]*.3+d[i+1]*.6+d[i+2]*.1;
   if(!s.i)drift=0;
-  const pole=Math.abs(s.pitch)===90,base=s.yaw+drift;
+  const pole=Math.abs(s.pitch)===70,base=s.yaw+drift;
   let yaw=base,pitch=s.tilt??s.pitch;
   /* align on the whole overlap: coarse search, then fine */
-  if(n)for(const[ry,rp,inc,step]of pole?[[30,9,6,4],[4,3,1,2]]:[[12,6,2,4],[1.5,1.5,.5,2]]){
-   const cy=yaw,cp=pitch;let min=Infinity;
+  if(n)for(const[ry,rp,inc,step]of pole?[[20,6,4,4],[3,2,1,2]]:[[12,6,2,4],[1.5,1.5,.5,2]]){
+   const cy=yaw,cp=pitch;
+   /* keep the guided angle unless another one is clearly better, so blank walls cannot drag a photo away */
+   const rate=(a,b)=>{let c=0,sum=0,sq=0;project(p,cy+a,cp+b,w,h,step,(k,i)=>{if(lq[k]){const e=gray(i)-low[k];c++;sum+=e;sq+=e*e}});return c<150?Infinity:sq/c-(sum/c)**2};
+   let min=rate(0,0)*.85;
    for(let a=-ry;a<=ry;a+=inc)for(let b=-rp;b<=rp;b+=pole?inc/2:inc){
-    let c=0,sum=0,sq=0;
-    project(p,cy+a,cp+b,w,h,step,(k,i)=>{if(lq[k]){const e=gray(i)-low[k];c++;sum+=e;sq+=e*e}});
-    if(c<150)continue;
-    const score=(sq/c-(sum/c)**2)*(1+(pole?.002:.01)*Math.hypot(cy+a-base,cp+b-(s.tilt??s.pitch)));
+    const score=rate(a,b)*(1+(pole?.002:.01)*Math.hypot(cy+a-base,cp+b-(s.tilt??s.pitch)));
     if(score<min){min=score;yaw=cy+a;pitch=cp+b}
    }
   }
